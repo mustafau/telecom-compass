@@ -165,8 +165,8 @@ async function runProviderTurn(
 
   let content: AnswerContent;
   try {
-    // Gemini native JSON Schema rejects z.union (used by card field values).
-    // Disable Google structuredOutputs and use a stringly synthesis schema, then normalize.
+    // Gemini rejects z.union and large constrained schemas ("too many states").
+    // Use a slim stringly schema with native structured outputs, then normalize.
     const useGoogleWorkaround = deps.modelProvider === "google";
     const synthesisSchema = useGoogleWorkaround
       ? googleSynthesisContentSchema
@@ -176,13 +176,6 @@ async function runProviderTurn(
       output: Output.object({ schema: synthesisSchema }),
       maxOutputTokens: deps.finalAnswerMaxTokens ?? 2_000,
       abortSignal: ctx.signal,
-      ...(useGoogleWorkaround
-        ? {
-            providerOptions: {
-              google: { structuredOutputs: false },
-            },
-          }
-        : {}),
       system: [
         "Synthesize a structured Compass answer from the evidence bundle only.",
         "Every factual claim and card field must cite evidenceIds from the bundle.",
@@ -490,44 +483,67 @@ function buildEnvelope(
 }
 
 /**
- * Gemini OpenAPI subset does not support z.union. Keep card values as strings
- * during model synthesis, then coerce into the real answer contract.
+ * Gemini OpenAPI subset rejects z.union and large min/max-constrained schemas.
+ * Keep a slim stringly synthesis shape, then coerce/clip into the answer contract.
  */
-const googleSynthesisContentSchema = answerContentSchema.extend({
-  cards: z
-    .array(
-      z.object({
-        kind: z.enum(["service", "troubleTicket", "serviceOrder", "estimate"]),
-        entityId: z.string().min(1).max(128),
-        title: z.string().max(160),
-        fields: z
-          .array(
-            z.object({
-              key: z.string().max(80),
-              label: z.string().max(100),
-              value: z.string().max(400),
-              evidenceId: z.string().min(1).max(128),
-              sourcePointer: z.string().max(300),
-            }),
-          )
-          .max(10),
-        evidenceIds: z.array(z.string().min(1).max(128)).max(16),
-      }),
-    )
-    .max(8),
+const googleSynthesisContentSchema = z.object({
+  status: z.enum(["answered", "partial", "insufficient_evidence", "clarification"]),
+  claims: z.array(
+    z.object({
+      kind: z.enum(["observation", "inference", "guidance", "clarification"]),
+      text: z.string(),
+      evidenceIds: z.array(z.string()),
+    }),
+  ),
+  cards: z.array(
+    z.object({
+      kind: z.enum(["service", "troubleTicket", "serviceOrder", "estimate"]),
+      entityId: z.string(),
+      title: z.string(),
+      fields: z.array(
+        z.object({
+          key: z.string(),
+          label: z.string(),
+          value: z.string(),
+          evidenceId: z.string(),
+          sourcePointer: z.string(),
+        }),
+      ),
+      evidenceIds: z.array(z.string()),
+    }),
+  ),
+  gaps: z.array(z.string()),
+  suggestedQuestions: z.array(z.string()),
 });
+
+function clip(value: string, max: number): string {
+  return value.length <= max ? value : value.slice(0, max);
+}
 
 function normalizeGoogleSynthesis(raw: unknown): AnswerContent {
   const parsed = googleSynthesisContentSchema.parse(raw);
   return answerContentSchema.parse({
-    ...parsed,
-    cards: parsed.cards.map((card) => ({
-      ...card,
-      fields: card.fields.map((field) => ({
-        ...field,
-        value: coerceCardValue(field.value),
-      })),
+    status: parsed.status,
+    claims: parsed.claims.slice(0, 12).map((claim) => ({
+      kind: claim.kind,
+      text: clip(claim.text.trim() || "No claim text returned.", 800),
+      evidenceIds: claim.evidenceIds.filter(Boolean).slice(0, 16),
     })),
+    cards: parsed.cards.slice(0, 8).map((card) => ({
+      kind: card.kind,
+      entityId: clip(card.entityId, 128) || "unknown",
+      title: clip(card.title, 160),
+      fields: card.fields.slice(0, 10).map((field) => ({
+        key: clip(field.key, 80),
+        label: clip(field.label, 100),
+        value: coerceCardValue(clip(field.value, 400)),
+        evidenceId: clip(field.evidenceId, 128),
+        sourcePointer: clip(field.sourcePointer, 300),
+      })),
+      evidenceIds: card.evidenceIds.filter(Boolean).slice(0, 16),
+    })),
+    gaps: parsed.gaps.slice(0, 8).map((gap) => clip(gap, 400)),
+    suggestedQuestions: parsed.suggestedQuestions.slice(0, 3).map((q) => clip(q, 200)),
   });
 }
 
